@@ -244,7 +244,7 @@ def _mock_happy_delete(order, *, sub_rows=None, storage_names=("kyc-face-1.jpg",
         )
     )
     respx.post(f"{BASE}/storage/v1/object/list/avatars").mock(
-        side_effect=rec("storage_list", lambda: httpx.Response(200, json=[{"name": n} for n in storage_names]))
+        side_effect=rec("storage_list", lambda: httpx.Response(200, json=[{"name": n, "id": f"obj-{n}"} for n in storage_names]))
     )
     respx.request("DELETE", f"{BASE}/storage/v1/object/avatars").mock(
         side_effect=rec("storage_remove", lambda: httpx.Response(200, json=[]))
@@ -371,9 +371,9 @@ async def test_delete_account_retry_after_partial_run_succeeds(monkeypatch):
 async def test_delete_storage_empties_private_buckets_after_048():
     """Once 048 creates `kyc`/`media`, deletion must remove the member's files there too."""
     lists = {
-        "avatars": [{"name": "primary-1.jpg"}],
-        "media": [{"name": "gallery-1.jpg"}],
-        "kyc": [{"name": "kyc-id-UAE-passport-1.jpg"}, {"name": "kyc-face-1.jpg"}],
+        "avatars": [{"name": "primary-1.jpg", "id": "obj"}],
+        "media": [{"name": "gallery-1.jpg", "id": "obj"}],
+        "kyc": [{"name": "kyc-id-UAE-passport-1.jpg", "id": "obj"}, {"name": "kyc-face-1.jpg", "id": "obj"}],
     }
     removed = {}
     for b, objs in lists.items():

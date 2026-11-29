@@ -24,6 +24,7 @@ counts), so the admin page shows progress and the outcome.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -95,6 +96,54 @@ async def wipe_targets() -> dict[str, Any]:
     return {"targets": targets, "admins": len(members & admins), "protected": len(members & protected)}
 
 
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+async def _top_level_folders(client: httpx.AsyncClient, bucket: str) -> list[str] | None:
+    """Folder names at the root of a bucket (None when the bucket doesn't exist)."""
+    from member_actions import _bucket_missing
+
+    out: list[str] = []
+    offset = 0
+    while True:
+        r = await client.post(
+            f"{SUPABASE_URL}/storage/v1/object/list/{bucket}",
+            json={"prefix": "", "limit": PAGE, "offset": offset},
+            headers=HEADERS,
+        )
+        if _bucket_missing(r):
+            return None
+        r.raise_for_status()
+        batch = r.json() or []
+        out.extend(o["name"] for o in batch if o.get("name") and not o.get("id"))
+        if len(batch) < PAGE:
+            return out
+        offset += PAGE
+
+
+async def sweep_orphan_storage() -> int:
+    """
+    Removes member folders (`<bucket>/<user_id>/…`) whose login no longer
+    exists — images left behind by deletions that ran before the sub-folder
+    fix (KYC drafts, blurred photos). Only folders named with a UUID that is
+    NOT a current login are touched, so admins, protected accounts, members
+    under legal hold and everyone still signed up keep their files.
+    """
+    from member_actions import _MEMBER_BUCKETS, delete_storage_folder
+
+    removed = 0
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        logins, _ = await _auth_users(client)
+        if not logins:
+            return 0  # couldn't see any login: never sweep blind
+        for bucket in _MEMBER_BUCKETS:
+            folders = await _top_level_folders(client, bucket)
+            for name in folders or []:
+                if _UUID.match(name) and name.lower() not in {u.lower() for u in logins}:
+                    removed += await delete_storage_folder(client, bucket, name)
+    return removed
+
+
 async def wipe_members() -> dict[str, Any]:
     from member_actions import MemberActionError, delete_account
 
@@ -109,5 +158,12 @@ async def wipe_members() -> dict[str, Any]:
         except Exception as e:  # one member's failure never stops the run
             logger.error("[wipe-members] member failed: %s", type(e).__name__)
             counts["failed"] += 1
+    # Images left behind by earlier deletions (soft: a failure here never
+    # undoes or fails the member deletions above).
+    try:
+        counts["orphan_files_removed"] = await sweep_orphan_storage()
+    except Exception as e:
+        logger.error("[wipe-members] orphan sweep failed: %s", type(e).__name__)
+        counts["orphan_files_removed"] = -1
     logger.warning("[wipe-members] done %s", counts)
     return counts

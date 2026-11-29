@@ -237,6 +237,10 @@ _DELETE_TARGETS: list[tuple[str, str]] = [
     ("match_requests", "receiver_id"),
     ("user_match_views", "user_id"),
     ("user_match_views", "target_user_id"),
+    # Lifetime suggestion ledger (069, NOT APPLIED until the owner runs it —
+    # a missing table answers 404, which is tolerated).
+    ("intro_ledger", "user_id"),
+    ("intro_ledger", "target_user_id"),
     ("notifications", "user_id"),
     ("notifications", "related_user_id"),
     ("messages", "sender_id"),
@@ -382,48 +386,87 @@ def _bucket_missing(resp: httpx.Response) -> bool:
     return resp.status_code in (400, 404) and "not found" in resp.text.lower()
 
 
+# Member folders are at most <uid>/<sub>/<file> today; the cap only stops a
+# malformed listing from recursing forever.
+_STORAGE_MAX_DEPTH = 6
+
+
+class _BucketMissing(Exception):
+    pass
+
+
+async def list_storage_files(client: httpx.AsyncClient, bucket: str, folder: str, _depth: int = 0) -> list[str]:
+    """
+    Every file path under `<bucket>/<folder>/`, at any depth.
+
+    Storage's list endpoint returns ONE folder level: a sub-folder comes back
+    as an entry with no `id` (e.g. `draft` for kyc/<uid>/draft/…, `blur` for
+    avatars/<uid>/blur/…). Removing that name deletes nothing, so sub-folders
+    are walked here. (Live bug 2026-11-29: KYC ID photos and blurred photos
+    survived account deletion.) Raises _BucketMissing for a bucket that
+    doesn't exist yet and MemberActionError on any other failure.
+    """
+    if _depth > _STORAGE_MAX_DEPTH:
+        logger.error("[delete-account] storage %s: folders nested too deep", bucket)
+        raise MemberActionError("storage_list_failed")
+    files: list[str] = []
+    offset = 0
+    while True:
+        listed = await client.post(
+            f"{SUPABASE_URL}/storage/v1/object/list/{bucket}",
+            json={"prefix": f"{folder}/", "limit": _STORAGE_PAGE, "offset": offset},
+            headers=_HEADERS,
+        )
+        if _bucket_missing(listed):
+            raise _BucketMissing(bucket)
+        if listed.status_code >= 300:
+            logger.error("[delete-account] storage list %s failed [%s]: %s", bucket, listed.status_code, listed.text[:200])
+            raise MemberActionError("storage_list_failed")
+        batch = listed.json() or []
+        for o in batch:
+            name = o.get("name")
+            if not name:
+                continue
+            path = f"{folder}/{name}"
+            if o.get("id"):
+                files.append(path)
+            else:
+                files.extend(await list_storage_files(client, bucket, path, _depth + 1))
+        if len(batch) < _STORAGE_PAGE:
+            return files
+        offset += _STORAGE_PAGE
+
+
+async def delete_storage_folder(client: httpx.AsyncClient, bucket: str, folder: str) -> int:
+    """Removes every file under `<bucket>/<folder>/`; returns how many. A missing bucket counts 0."""
+    try:
+        names = await list_storage_files(client, bucket, folder)
+    except _BucketMissing:
+        return 0
+    for i in range(0, len(names), _STORAGE_PAGE):
+        rm = await client.request(
+            "DELETE",
+            f"{SUPABASE_URL}/storage/v1/object/{bucket}",
+            json={"prefixes": names[i : i + _STORAGE_PAGE]},
+            headers=_HEADERS,
+        )
+        if rm.status_code >= 300:
+            logger.error("[delete-account] storage remove %s failed [%s]: %s", bucket, rm.status_code, rm.text[:200])
+            raise MemberActionError("storage_delete_failed")
+    return len(names)
+
+
 async def _delete_storage(client: httpx.AsyncClient, user_id: str) -> int:
     """
-    Removes everything under `<bucket>/<user_id>/` in every member bucket
-    (profile, gallery, blurred derivatives, KYC). A bucket that doesn't exist
-    yet is skipped. Raises on a failed list/remove so the auth user is NOT
-    deleted while identity documents are still stored — a retry finishes it.
+    Removes everything under `<bucket>/<user_id>/` — including sub-folders
+    such as draft/ and blur/ — in every member bucket (profile, gallery,
+    blurred derivatives, KYC). A bucket that doesn't exist yet is skipped.
+    Raises on a failed list/remove so the auth user is NOT deleted while
+    identity documents are still stored — a retry finishes it.
     """
     total = 0
     for bucket in _MEMBER_BUCKETS:
-        names: list[str] = []
-        offset = 0
-        missing = False
-        while True:
-            listed = await client.post(
-                f"{SUPABASE_URL}/storage/v1/object/list/{bucket}",
-                json={"prefix": f"{user_id}/", "limit": _STORAGE_PAGE, "offset": offset},
-                headers=_HEADERS,
-            )
-            if bucket != "avatars" and _bucket_missing(listed):
-                missing = True
-                break
-            if listed.status_code >= 300:
-                logger.error("[delete-account] storage list %s failed [%s]: %s", bucket, listed.status_code, listed.text[:200])
-                raise MemberActionError("storage_list_failed")
-            batch = listed.json() or []
-            names.extend(f"{user_id}/{o['name']}" for o in batch if o.get("name"))
-            if len(batch) < _STORAGE_PAGE:
-                break
-            offset += _STORAGE_PAGE
-        if missing:
-            continue
-        for i in range(0, len(names), _STORAGE_PAGE):
-            rm = await client.request(
-                "DELETE",
-                f"{SUPABASE_URL}/storage/v1/object/{bucket}",
-                json={"prefixes": names[i : i + _STORAGE_PAGE]},
-                headers=_HEADERS,
-            )
-            if rm.status_code >= 300:
-                logger.error("[delete-account] storage remove %s failed [%s]: %s", bucket, rm.status_code, rm.text[:200])
-                raise MemberActionError("storage_delete_failed")
-        total += len(names)
+        total += await delete_storage_folder(client, bucket, user_id)
     return total
 
 

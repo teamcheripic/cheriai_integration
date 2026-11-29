@@ -69,11 +69,16 @@ async def test_wipe_deletes_without_email_and_reports_legal_holds(monkeypatch):
         return {"ok": True}
 
     monkeypatch.setattr(member_actions, "delete_account", fake_delete)
+
+    async def no_orphans():
+        return 0
+
+    monkeypatch.setattr(admin_wipe, "sweep_orphan_storage", no_orphans)
     out = await admin_wipe.wipe_members()
     assert {u for u, _ in calls} == {M1, M2, HELD, NOPROFILE}
     assert all(notify is False for _, notify in calls)
     assert PANEL_ADMIN not in {u for u, _ in calls}
-    assert out == {"deleted": 3, "legal_hold": 1, "failed": 0, "kept_admins": 2, "kept_protected": 1}
+    assert out == {"deleted": 3, "legal_hold": 1, "failed": 0, "kept_admins": 2, "kept_protected": 1, "orphan_files_removed": 0}
 
 
 @respx.mock
