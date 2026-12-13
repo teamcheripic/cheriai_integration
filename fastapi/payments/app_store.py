@@ -99,6 +99,51 @@ def is_member_id(v: Any) -> bool:
     return isinstance(v, str) and bool(_UUID.match(v))
 
 
+async def log_store_event(
+    *,
+    source: str,
+    outcome: str,
+    event_type: Optional[str] = None,
+    environment: Optional[str] = None,
+    store: Optional[str] = None,
+    user_id: Optional[str] = None,
+    product_id: Optional[str] = None,
+    tier: Optional[str] = None,
+    detail: Optional[str] = None,
+) -> None:
+    """One row in store_billing_events (migration 073) for the admin's
+    RevenueCat monitor. Never raises: monitoring must not break billing.
+    Never pass secrets or raw bodies here."""
+    from payments.registry import PG_BASE, _HEADERS
+
+    row = {
+        "source": source,
+        "outcome": outcome[:40],
+        "event_type": (event_type or None) and str(event_type)[:60],
+        "environment": (environment or None) and str(environment)[:20],
+        "store": (store or None) and str(store)[:30],
+        "user_id": user_id if is_member_id(user_id) else None,
+        "product_id": (product_id or None) and str(product_id)[:120],
+        "tier": tier,
+        "detail": (detail or None) and str(detail)[:300],
+    }
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.post(f"{PG_BASE}/store_billing_events", json=row,
+                                  headers={**_HEADERS, "Prefer": "return=minimal"})
+        if r.status_code >= 300 and r.status_code != 404:  # 404: 073 not applied yet
+            logger.warning("[app_store] event log insert failed [%s]", r.status_code)
+    except Exception as e:  # pragma: no cover - network
+        logger.warning("[app_store] event log insert failed: %r", e)
+
+
+def _sync_outcome(synced: List[Dict[str, Any]]) -> Tuple[str, Optional[str]]:
+    if not synced:
+        return "ignored", None
+    tier = synced[0].get("tier")
+    return ("applied" if any(x.get("applied") for x in synced) else "unchanged"), tier
+
+
 def _parse_ts(v: Any) -> Optional[datetime]:
     if not isinstance(v, str) or not v:
         return None
@@ -336,6 +381,43 @@ class AppStoreProvider(Provider):
         )
 
     async def handle_webhook(self, headers: Mapping[str, str], body: bytes) -> Dict[str, Any]:
+        """Process a webhook and record it in store_billing_events."""
+        meta: Dict[str, Any] = {}
+        try:
+            raw = json.loads(body or b"{}")
+            ev = raw.get("event") if isinstance(raw, dict) else None
+            if isinstance(ev, dict):
+                ids = self.member_ids(ev)
+                meta = {
+                    "event_type": ev.get("type"), "environment": ev.get("environment"), "store": ev.get("store"),
+                    "user_id": ids[0] if ids else None, "product_id": ev.get("product_id"),
+                }
+        except ValueError:
+            pass
+        try:
+            result = await self._handle_webhook(headers, body)
+        except WebhookVerificationError as e:
+            # Unverified: keep only the reason (the body could be anything).
+            await log_store_event(source="webhook", outcome="rejected", detail=str(e))
+            raise
+        except Exception as e:
+            await log_store_event(source="webhook", outcome="error", detail=type(e).__name__, **meta)
+            raise
+        status = result.get("status")
+        if status == "test_ok":
+            outcome, tier = "test", None
+        elif status == "sandbox_ignored":
+            outcome, tier = "ignored", None
+            meta["detail"] = "sandbox purchases are switched off (config accept_sandbox)"
+        elif "sync" in result:
+            sync = result["sync"]
+            outcome, tier = _sync_outcome(sync if isinstance(sync, list) else [sync])
+        else:
+            outcome, tier = "ignored", None
+        await log_store_event(source="webhook", outcome=outcome, tier=tier, **meta)
+        return result
+
+    async def _handle_webhook(self, headers: Mapping[str, str], body: bytes) -> Dict[str, Any]:
         from payments.normalized import apply_normalized_event
 
         self._check_auth(headers)

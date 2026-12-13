@@ -432,14 +432,23 @@ async def billing_app_store_sync(user_id: str = Depends(get_current_user_id)):
     p = await registry.get_provider(registry.STORE_PROVIDER_ID)
     if p is None or not p.implemented or not p.is_configured():
         _unavailable()
+    from payments.app_store import log_store_event
+
     try:
         out = await p.sync_member(user_id)  # type: ignore[attr-defined]
     except ProviderError as e:
         logger.warning("[payments] app_store sync unavailable: %s", e)
+        await log_store_event(source="app_sync", event_type="SYNC", outcome="error", user_id=user_id, detail=str(e))
         _unavailable()
     except Exception as e:
         logger.error("[payments] app_store sync failed: %r", e, exc_info=True)
+        await log_store_event(source="app_sync", event_type="SYNC", outcome="error", user_id=user_id, detail=type(e).__name__)
         _unavailable()
+    await log_store_event(
+        source="app_sync", event_type="SYNC", user_id=user_id,
+        outcome="applied" if out.get("applied") else "unchanged", tier=out.get("tier"),
+        detail=out.get("reason"),
+    )
     return {"tier": out.get("tier") or "basic", "applied": bool(out.get("applied"))}
 
 

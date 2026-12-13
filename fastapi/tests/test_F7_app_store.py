@@ -337,7 +337,9 @@ def _sync_env(monkeypatch, p, sub, current):
 
 def test_sync_applies_store_purchase(monkeypatch):
     p = provider()
-    applied = _sync_env(monkeypatch, p, subscriber(), None)
+    # sync_member reads the real clock, so expiry must be relative to now (not NOW)
+    live = subscriber(expires=datetime.now(timezone.utc) + timedelta(days=20))
+    applied = _sync_env(monkeypatch, p, live, None)
     out = asyncio.run(p.sync_member(U))
     assert out["tier"] == "premium-lite" and out["applied"] is True and applied[0].kind == EVENT_SUBSCRIPTION_ACTIVE
 
@@ -442,3 +444,50 @@ def test_webhook_auth_missing_env_rejects(monkeypatch):
 def test_store_provider_can_never_be_the_web_active_provider():
     codes = [c for c, _ in payments_api.switch_refusals(provider())]
     assert codes == ["store_provider_native_only"]
+
+
+# ---------------------------------------------------------------------------
+# Monitoring log (migration 073: store_billing_events)
+# ---------------------------------------------------------------------------
+def _logged(route):
+    return [json.loads(c.request.content) for c in route.calls]
+
+
+@respx.mock
+def test_webhook_purchase_is_logged_for_admin(client, monkeypatch):
+    mock_db()
+    log = respx.post(f"{PG}/store_billing_events").mock(return_value=httpx.Response(201))
+
+    async def sync(self, uid):
+        return {"user_id": uid, "tier": "premium-lite", "applied": True}
+
+    monkeypatch.setattr(AppStoreProvider, "sync_member", sync)
+    body = hook("INITIAL_PURCHASE", store="APP_STORE")
+    assert client.post("/billing/webhook/app_store", content=body, headers={"Authorization": "rc-hook-secret"}).status_code == 200
+    (row,) = _logged(log)
+    assert row["source"] == "webhook" and row["outcome"] == "applied" and row["tier"] == "premium-lite"
+    assert row["event_type"] == "INITIAL_PURCHASE" and row["store"] == "APP_STORE" and row["user_id"] == U
+    assert row["product_id"] == IOS_PRODUCT and row["environment"] == "PRODUCTION"
+
+
+@respx.mock
+def test_rejected_webhook_is_logged_without_body_details(client):
+    mock_db()
+    log = respx.post(f"{PG}/store_billing_events").mock(return_value=httpx.Response(201))
+    client.post("/billing/webhook/app_store", content=hook("INITIAL_PURCHASE"), headers={"Authorization": "nope"})
+    (row,) = _logged(log)
+    assert row["outcome"] == "rejected" and row["user_id"] is None and row["product_id"] is None
+
+
+@respx.mock
+def test_app_sync_is_logged_and_log_failure_never_breaks_billing(client, monkeypatch):
+    mock_db()
+    log = respx.post(f"{PG}/store_billing_events").mock(return_value=httpx.Response(500))
+
+    async def sync(self, uid):
+        return {"tier": "premium", "applied": True}
+
+    monkeypatch.setattr(AppStoreProvider, "sync_member", sync)
+    assert client.post("/billing/app-store/sync").json() == {"tier": "premium", "applied": True}
+    (row,) = _logged(log)
+    assert row["source"] == "app_sync" and row["outcome"] == "applied" and row["user_id"] == U
