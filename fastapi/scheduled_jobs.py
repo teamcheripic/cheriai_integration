@@ -90,7 +90,7 @@ JOBS: dict[str, Job] = {
             "ENABLE_DAILY_EMAIL_CRON", "DAILY_EMAIL_CRON_SCHEDULE", False, "30 8 * * *"),
         Job("intro_delivery", "Introduction delivery", _intro_delivery,
             "intro_delivery_enabled", "intro_delivery_cron",
-            "ENABLE_INTRO_DELIVERY", "INTRO_DELIVERY_CRON", True, "0 8 * * *"),
+            "ENABLE_INTRO_DELIVERY", "INTRO_DELIVERY_CRON", True, "0 * * * *"),
         Job("stripe_reconcile", "Stripe reconciliation (website)", _stripe_reconcile,
             "stripe_reconcile_enabled", "stripe_reconcile_cron",
             "ENABLE_STRIPE_RECONCILE", "STRIPE_RECONCILE_CRON", True, "15 3 * * *"),

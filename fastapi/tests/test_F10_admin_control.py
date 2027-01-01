@@ -77,7 +77,7 @@ async def test_env_and_default_are_fallbacks_when_no_row(monkeypatch):
     monkeypatch.setenv("ENABLE_KYC_RETENTION", "off")
     cfg({})
     assert await sj.job_settings(sj.JOBS["kyc_retention"]) == (False, "45 3 * * *")
-    assert await sj.job_settings(sj.JOBS["intro_delivery"]) == (True, "0 8 * * *")
+    assert await sj.job_settings(sj.JOBS["intro_delivery"]) == (True, "0 * * * *")
 
 
 @respx.mock
